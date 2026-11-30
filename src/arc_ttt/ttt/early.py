@@ -76,20 +76,31 @@ def _top_vote(te):
     return v[0] if v else None
 
 
-def features(rec, k: int, prev_k: int | None) -> dict[str, list[float]]:
-    """Feature vector per group for decision step k (only information available at k)."""
-    cp = _cp(rec, k)
-    te0 = cp["tests"][0]
-    exp = te0.get("expected_shape")
-    free = [float(rec.get("n_pairs") or 0), float(exp is not None),
+def loss_features(n_pairs, expected_shape, n_train_samples, l0, lk=None, lprev=None) -> list[float]:
+    """The "loss" feature group (free features + leave-one-out loss curve). Shared with the live
+    triage in core.py, so offline analysis and live runs use exactly the same inputs."""
+    nan = float("nan")
+    l0 = nan if l0 is None else float(l0)
+    lk = l0 if lk is None else float(lk)
+    lprev = lk if lprev is None else float(lprev)
+    exp = expected_shape
+    free = [float(n_pairs or 0), float(exp is not None),
             math.log(1 + exp[0] * exp[1]) if exp else 0.0,
-            math.log(1 + (rec.get("n_train_samples") or 0))]
-    l0, lk = _loo(rec, 0), _loo(rec, k)
-    lprev = _loo(rec, max(0, k - 8))
+            math.log(1 + (n_train_samples or 0))]
     loss = [math.log(l0 + 1e-6) if not math.isnan(l0) else 0.0,
             math.log(lk + 1e-6) if not math.isnan(lk) else 0.0,
             (lk / l0) if l0 and not math.isnan(lk) else 1.0,
             ((lprev - lk) / l0) if l0 and not math.isnan(lk) and not math.isnan(lprev) else 0.0]
+    return free + loss
+
+
+def features(rec, k: int, prev_k: int | None) -> dict[str, list[float]]:
+    """Feature vector per group for decision step k (only information available at k)."""
+    cp = _cp(rec, k)
+    te0 = cp["tests"][0]
+    lf = loss_features(rec.get("n_pairs"), te0.get("expected_shape"), rec.get("n_train_samples"),
+                       _loo(rec, 0), _loo(rec, k), _loo(rec, max(0, k - 8)))
+    free = lf[:4]
     tf = np.mean([_test_feats(te) for te in cp["tests"]], axis=0).tolist()
     stable = 0.0
     if prev_k is not None:
@@ -97,7 +108,7 @@ def features(rec, k: int, prev_k: int | None) -> dict[str, list[float]]:
         stable = float(np.mean([_top_vote(a) is not None and _top_vote(a) == _top_vote(b)
                                 for a, b in zip(cp["tests"], pcp["tests"])]))
     pred = tf + [stable]
-    return {"free": free, "loss": free + loss, "pred": free + loss + pred}
+    return {"free": free, "loss": lf, "pred": lf + pred}
 
 
 # ------------------------------------------------------------------ models

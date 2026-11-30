@@ -24,6 +24,9 @@ from ..model_utils import load_model
 from .core import TestTimeTrainer
 
 
+T_START = time.time()   # for the one-off model-loading time, logged next to the results
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/ttt.yaml")
@@ -36,6 +39,9 @@ def main():
     ap.add_argument("--stop-rule", default=None,
                     help="live adaptive stopping: plateau:0.05 | rel:0.05 | best:loo_loss[:tol] | best:holdout_loss[:tol] "
                          "(decides at the predict_at checkpoints, predicts once)")
+    ap.add_argument("--triage", default=None,
+                    help="live triage: a predictor from `python -m arc_ttt.ttt.triage fit` (optionally PATH:TAU); "
+                         "puzzles it predicts hopeless are skipped entirely")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--time-limit-hours", type=float, default=None)
@@ -47,6 +53,12 @@ def main():
         tc["holdout"] = True
     if args.stop_rule:
         tc["stop_rule"] = args.stop_rule
+    if args.triage:
+        path, _, tau = args.triage.partition(":")
+        tc["triage"] = json.loads(Path(path).read_text())
+        if tau:
+            tc["triage"]["tau"] = float(tau)
+        print(f"live triage with {path}, threshold {tc['triage']['tau']}")
     out = Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
     pred_path = out / f"ttt.shard{args.shard}.jsonl"
     json.dump({"config": cfg, "ttt": tc, "args": vars(args)}, open(out / "run_config.json", "w"), indent=2)
@@ -75,6 +87,7 @@ def main():
     print(f"{len(tasks)} tasks, {len(done)} already done")
     f = open(pred_path, "a")
     start = time.time()
+    (out / f"load_seconds.shard{args.shard}.txt").write_text(f"{start - T_START:.1f}\n")
     for n, task in enumerate(tasks, 1):
         if task["id"] in done:
             continue
@@ -87,6 +100,10 @@ def main():
         if torch.cuda.is_available():
             rec["peak_mem_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 2)
         f.write(json.dumps(rec) + "\n"); f.flush()
+        if not rec["checkpoints"]:
+            print(f"[{n}/{len(tasks)}] {task['id']}: skipped by triage (p={rec['triage']['p']}) "
+                  f"({rec['seconds']}s)", flush=True)
+            continue
         last = rec["checkpoints"][-1]
         solved = sum(any(g == t for g in te["vote"]) for te, t in zip(last["tests"], rec["targets"]))
         print(f"[{n}/{len(tasks)}] {task['id']}: step {last['step']} vote {solved}/{len(rec['targets'])} "

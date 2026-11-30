@@ -79,6 +79,13 @@ Analysis (laptop):
 - `python -m arc_ttt.ttt.triage eval <run>` (fit and threshold on half the puzzles, scored on the other half)
 - `python -m arc_ttt.ttt.wavg <run>` (EMA vs live weights)
 
+### Live end-to-end triage (TA feedback, Nov 24)
+
+`bash scripts/run_live_partner.sh 2>&1 | tee -a runs/live.log` (~3 h, shuts down at the end): a fixed 64-step run and a
+live triage run (`--triage configs/triage_predictor.json`, the predictor frozen on the ARC eval early run) on ConceptARC,
+then `python -m arc_ttt.ttt.triage live <fixed> <triage>`: ARC score, McNemar, and wall-clock GPU time per run.
+Results land in `results/final/live-*` ready to push.
+
 ## Final runs (after Check-in 2)
 
 | Run | Command | Time |

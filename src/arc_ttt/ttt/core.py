@@ -123,6 +123,27 @@ class TestTimeTrainer:
         all_demos = task["train"]  # predictions always see every demo pair
 
         self.reset()
+        triage = None
+        if c.get("triage"):
+            # Live triage: decide from the demos and the untrained adapter's leave-one-out loss
+            # whether to spend any compute on this puzzle at all. Skipped = no training, no prediction.
+            from .early import loss_features
+            from .predict import size_rule
+            from .triage import predict as triage_predict
+            import numpy as np
+            t0 = time.time()
+            l0 = self._mean_loss(loo_identity)
+            rule = size_rule(all_demos)
+            exp = list(rule(task["test"][0]["input"])) if rule else None
+            x = np.array([loss_features(len(all_demos), exp, len(samples), l0)])
+            p_solve = float(triage_predict(c["triage"], x)[0])
+            triage = {"p": round(p_solve, 4), "tau": c["triage"]["tau"], "skipped": p_solve < c["triage"]["tau"],
+                      "seconds": round(time.time() - t0, 3)}
+            if triage["skipped"]:
+                return {"task": task["id"], "n_pairs": len(task["train"]), "holdout_index": ho_index,
+                        "n_train_samples": len(samples), "triage": triage,
+                        "signals": [{"step": 0, "loo_loss": l0, "signal_seconds": triage["seconds"]}],
+                        "checkpoints": [], "targets": [t.get("output") for t in task["test"]]}
         opt = torch.optim.AdamW(self.params, lr=c["lr"], weight_decay=0.0)
         warm = c.get("warmup_steps", 0)
         sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / warm) if warm else 1.0)
@@ -197,6 +218,8 @@ class TestTimeTrainer:
             "checkpoints": checkpoints,
             "targets": [t.get("output") for t in task["test"]],
         }
+        if triage is not None:
+            rec["triage"] = triage
         if rule is not None:
             rec["stop_rule"] = c["stop_rule"]
             rec["stopped_at"] = stopped_at

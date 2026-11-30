@@ -25,3 +25,10 @@ def test_fit_predict_separates():
     X = np.array([[0.0], [0.1], [1.0], [1.1]] * 5); y = np.array([0, 0, 1, 1] * 5, dtype=float)
     p = predict(fit(X, y), X)
     assert p[y == 1].min() > p[y == 0].max()
+
+
+def test_live_features_match_offline():
+    from arc_ttt.ttt.early import features, loss_features
+    rec = {"n_pairs": 3, "n_train_samples": 48, "signals": [{"step": 0, "loo_loss": 0.7}],
+           "checkpoints": [{"step": 0, "tests": [{"expected_shape": [5, 6], "aug_cand": [], "vote": []}]}]}
+    assert features(rec, 0, None)["loss"] == loss_features(3, [5, 6], 48, 0.7)

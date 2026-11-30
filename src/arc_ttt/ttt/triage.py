@@ -4,6 +4,9 @@ rest the full budget. Offline, from logged runs.
     # within one run: fit on half the puzzles, pick the threshold there, score on the other half
     python -m arc_ttt.ttt.triage eval runs/ttt-rearc-0.5b/full-early
 
+    # live runs, end to end: a fixed budget vs triage (python -m arc_ttt.ttt.run ... --triage triage.json)
+    python -m arc_ttt.ttt.triage live runs/conceptarc/live-fixed runs/conceptarc/live-triage
+
     # freeze a predictor on one run, then apply it unchanged to another dataset
     python -m arc_ttt.ttt.triage fit runs/ttt-rearc-0.5b/full-early --out results/final/triage.json
     python -m arc_ttt.ttt.triage eval runs/conceptarc/final --predictor results/final/triage.json
@@ -219,10 +222,64 @@ def cmd_eval(args):
         Path(args.out).write_text(text + "\n")
 
 
+def _live_load(d):
+    recs = {}
+    for f in sorted(Path(d).glob("ttt.shard*.jsonl")):
+        for line in open(f):
+            r = json.loads(line)
+            recs[r["task"]] = r
+    load = sum(float(f.read_text()) for f in Path(d).glob("load_seconds.shard*.txt"))
+    return recs, load
+
+
+def _live_score(r, method, use_avg):
+    if not r["checkpoints"]:
+        return 0.0
+    cp = r["checkpoints"][-1]
+    cp = cp["avg"] if use_avg and "avg" in cp else cp
+    return score(cp, r["targets"], method)
+
+
+def cmd_live(args):
+    """End-to-end comparison of two live runs on the same puzzles: wall-clock time of every puzzle
+    (training, signals, triage decision, predictions) plus the one-off model loading."""
+    from .wavg import mcnemar
+    (A, la), (B, lb) = _live_load(args.fixed), _live_load(args.triage)
+    tasks = sorted(set(A) & set(B))
+    out = [f"LIVE END-TO-END - {len(tasks)} puzzles in both runs, {args.method.upper()}", "=" * 72]
+    rows = []
+    for name, R, load in (("fixed budget", A, la), ("triage", B, lb)):
+        secs = sum(R[t]["seconds"] for t in tasks)
+        sc = [_live_score(R[t], args.method, args.avg) for t in tasks]
+        skipped = sum(1 for t in tasks if not R[t]["checkpoints"])
+        rows.append((name, secs, load, sc, skipped))
+        out.append(f"{name:<13} ARC score {100 * sum(sc) / len(sc):5.1f}%   puzzles skipped {skipped:>3}   "
+                   f"GPU wall time {secs / 3600:5.2f} h + {load / 60:.1f} min model loading   "
+                   f"({secs / len(tasks):.1f} s/puzzle)")
+    (_, sa, la_, ca, _), (_, sb, lb_, cb, _) = rows
+    w = sum(b > a for a, b in zip(ca, cb)); l = sum(b < a for a, b in zip(ca, cb))
+    out.append(f"triage vs fixed: {100 * (sum(cb) - sum(ca)) / len(tasks):+.1f} pts (+{w}/-{l}, McNemar p={mcnemar(w, l):.3f}), "
+               f"{100 * (1 - (sb + lb_) / (sa + la_)):.0f}% less end-to-end time")
+    lost = [t for t, a, b in zip(tasks, ca, cb) if a > b]
+    if lost:
+        out.append(f"solved by the fixed budget but skipped or missed by triage: {', '.join(lost[:12])}"
+                   + (" ..." if len(lost) > 12 else ""))
+    text = "\n".join(out)
+    print(text)
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text + "\n")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("fit", "eval"):
+    lv = sub.add_parser("live")
+    lv.add_argument("fixed"); lv.add_argument("triage")
+    lv.add_argument("--method", choices=["vote", "poe"], default="poe")
+    lv.add_argument("--avg", action="store_true")
+    lv.add_argument("--out", default=None)
+    for name in ("fit", "eval"):  # noqa: B007
         s = sub.add_parser(name)
         s.add_argument("dirs", nargs="+")
         s.add_argument("--method", choices=["vote", "poe"], default="poe")
@@ -232,7 +289,7 @@ def main():
     sub.choices["eval"].add_argument("--repeats", type=int, default=10)
     sub.choices["eval"].add_argument("--subset", default=None)
     args = ap.parse_args()
-    (cmd_fit if args.cmd == "fit" else cmd_eval)(args)
+    {"fit": cmd_fit, "eval": cmd_eval, "live": cmd_live}[args.cmd](args)
 
 
 if __name__ == "__main__":
