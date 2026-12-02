@@ -1,9 +1,9 @@
 \documentclass{article}
 
-% Final report: <= 8 pages excluding references, appendix and contribution statement.
+% Final report: <= 8 pages excluding references and the contribution statement.
 % Needs neurips_2026.sty next to this file (Overleaf "Formatting Instructions for NeurIPS 2026").
 \usepackage[preprint,nonatbib]{neurips_2026}
-\makeatletter\renewcommand{\@noticestring}{}\makeatother   % remove "Preprint" footer; delete if it errors
+\makeatletter\renewcommand{\@noticestring}{}\makeatother   % remove the "Preprint" footer
 
 \usepackage[utf8]{inputenc}
 \usepackage[T1]{fontenc}
@@ -14,132 +14,191 @@
 \usepackage{microtype}
 \usepackage{xcolor}
 \usepackage{graphicx}
-\usepackage{pgfplots}
-\pgfplotsset{compat=1.17}
 \usepackage[style=alphabetic,maxbibnames=99]{biblatex}
 \addbibresource{references.bib}
 
-% Placeholders: everything in \todo{} must be filled before submitting. Search for "todo".
 \newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
 
-\title{Where Should Test-Time Compute Go?\\Adaptive Training and Inference Budgets for ARC-AGI}
+\title{Where Should Test-Time Compute Go?\\Adaptive Budgets for Test-Time Training on ARC-AGI}
 
 \author{%
   Avi Karthikeyan \\ \texttt{avijithk@andrew.cmu.edu} \And
-  \textcolor{red}{[Partner name]} \\ \texttt{\textcolor{red}{[andrewid]}@andrew.cmu.edu}
+  Nikhil Konkimalla \\ \texttt{nkonkima@andrew.cmu.edu}
 }
 
 \begin{document}
 \maketitle
 
 \begin{abstract}
-Test-time training (TTT), fine-tuning a small adapter on each task's own demonstrations before answering, is the strongest known recipe for language models on the Abstraction and Reasoning Corpus (ARC-AGI-1), but it spends the same compute on every task. We study where per-task compute should go. With Qwen2.5-0.5B and LoRA, TTT with product-of-experts selection lifts the ARC score on the 400 public evaluation tasks from 3.1\% to 16.6\%. Stopping rules for the training budget, built on leave-one-out and held-out losses, appear to help when chosen on the evaluation tasks (+1.2 points) but the gain vanishes when they are chosen and scored on disjoint halves ($+0.1 \pm 1.4$ points); a learned per-task budget predictor likewise only ties fixed budgets. Because one prediction costs about as much as 64 training steps, we turn to \todo{adaptive inference result}. \todo{re-arc / constrained decoding / warm-start headline numbers}.
+Test-time training (TTT), where a small adapter is fine-tuned on each task's demonstrations before answering, is the strongest known way to apply language models to the Abstraction and Reasoning Corpus (ARC-AGI-1). It also spends the same compute on every task, which is what we set out to change. With Qwen2.5-0.5B and LoRA, TTT raises the ARC score on the 400 public evaluation tasks from 3.1\% to 16.6\%, and constrained decoding plus synthetic training data (re-arc) bring it to 25.6\% at the same cost. Adaptive stopping rules for the training budget do not beat a fixed budget once tested on held-out tasks. We trace this to three causes: almost all of the possible savings come from tasks that are never solved, one prediction costs as much as 64 training steps, and our best early predictor of success levels off at an AUC of 0.80. Skipping tasks that look hopeless before spending anything on them, which we call \emph{triage}, does pay off on ARC, gaining 7.4 points over the best fixed budget at equal GPU time on held-out tasks. It does not carry over to ConceptARC, an easier benchmark with few hopeless tasks.
 \end{abstract}
 
-% ===========================================================================
 \section{Introduction}
 
-The Abstraction and Reasoning Corpus (ARC-AGI-1) \cite{chollet2019measure} tests few-shot rule induction: each task gives 2--10 demonstration pairs of colored grids (up to $30\times30$, 10 colors) and asks for the output of a new input grid. Every evaluation task uses a rule unseen in training, so memorization does not help; ARC directly probes how deep models generalize from a handful of examples.
+ARC-AGI-1 \cite{chollet2019measure} is a set of abstract reasoning puzzles. Each task shows two to five input--output pairs of colored grids (up to $30{\times}30$ cells, 10 colors) and asks for the output of one to three new inputs, with two attempts each. Every task follows a different rule, so answers can't be memorized, and people solve many tasks that ML systems still miss. We picked ARC because it tests few-shot generalization directly, its 400 public evaluation tasks give a fixed and fair comparison, and its best language-model approach raises a compute question that matters beyond ARC.
 
-The strongest open approaches \cite{akyurek2024surprising,franzen2025product} adapt a language model to \emph{each task} with test-time training (TTT) and pick answers by scoring candidates across augmented views of the task. These methods spend a fixed budget on every task, although that budget strongly affects accuracy and dominates total compute \cite{deliege2026trainingbudgets}. We ask a simple question: \emph{can per-task compute be spent where it helps?}
+That approach is \emph{test-time training} (TTT) \cite{akyurek2024surprising}: before answering, the model is briefly fine-tuned on the task's own demonstrations, hiding one pair at a time and predicting it from the others. TTT multiplies accuracy, but every task gets the same number of training steps even though tasks vary a lot. A few are solved within 8 steps, while most are never solved at all. We ask whether that compute can go where it actually helps.
 
-\textbf{Contributions.}
-(1) A complete, reproducible TTT pipeline for a 0.5B model that logs every candidate and checkpoint, so any stopping or selection policy can be replayed offline at zero GPU cost.
-(2) A careful negative result: stopping rules for the TTT \emph{training} budget, including relative-loss, plateau, held-out early stopping and a learned budget predictor, do not beat fixed budgets once rule selection is cross-validated; we show why (inference dominates per-task cost, and training losses stop being informative as the adapter fits the demonstrations).
-(3) \todo{Adaptive inference: candidates generated in small batches until they agree; result.}
-(4) \todo{Cheap accuracy gains: constrained grid decoding, size filtering, a shared warm-start on the evaluation demonstrations, and procedurally generated training data (re-arc) --- results.}
+We use Qwen2.5-0.5B \cite{qwen2024qwen25} with LoRA \cite{hu2021lora} adapters. The model is small enough that we can train a separate adapter for every task on one A10G GPU, and it reads grids written as plain text. Our \textbf{baseline} is the standard recipe: fine-tune on the 400 training tasks, run TTT for a set number of steps on each evaluation task, and choose two answers across 8 augmented views by voting or by a product of experts (PoE) \cite{franzen2025product}. Our \textbf{new approaches} adapt the budget per task, using stopping rules based on training losses or answer agreement, a learned predictor of which tasks TTT will solve, and triage, which drops predicted-hopeless tasks up front. We measure the ARC score (exact match, 2 attempts) against GPU time per task, compare each adaptive policy to the best fixed budget at the same compute, choose all policy settings on held-out tasks, and check generalization on ConceptARC \cite{moskvichev2023conceptarc}.
 
-% ===========================================================================
-\section{Related work}
+\textbf{Summary of results.} TTT takes the baseline from 3.1\% to 16.6\%, and constrained decoding with re-arc data reaches 25.6\% at the same cost (\S\ref{sec:sources}). Stopping rules fail to beat a fixed budget on held-out tasks (\S\ref{sec:stopping}). The reasons are that the savings sit in tasks that are never solved, an answer costs as much as all of training, and success is only moderately predictable (\S\ref{sec:diagnosis}). Triage turns this into a 7.4-point gain at equal compute on held-out ARC tasks, but it fails on ConceptARC (\S\ref{sec:triage}).
 
-\textbf{ARC.} \textcite{chollet2019measure} defines intelligence as skill-acquisition efficiency and introduces ARC, with tasks built on core-knowledge priors and held-out evaluation rules. ConceptARC \cite{moskvichev2023conceptarc} groups ARC-style tasks by concept (e.g.\ inside/outside, counting) to test whether solvers generalize a concept rather than a single task; we use it as a transfer check.
+\section{Literature Review}
 
-\textbf{Test-time training.} \textcite{akyurek2024surprising} build leave-one-out training examples from each task's demonstrations, expand them with invertible augmentations, and fine-tune a LoRA adapter \cite{hu2021lora} per task, reaching up to $6\times$ the accuracy of the fine-tuned model alone and 53\% on the public validation set with an 8B model. \textcite{franzen2025product} reach 71.6\% on the public evaluation set at about 2 cents per task; their \emph{product of experts} (PoE) re-scores each candidate by its probability under several augmented views and multiplies them. \textcite{deliege2026trainingbudgets} show in a controlled study that the per-task TTT budget strongly affects accuracy while dominating compute. All of these spend the same budget on every task.
+\textbf{Test-time training for ARC} \cite{akyurek2024surprising}. Language models fine-tuned on ARC-style data solve few new ARC tasks by reading the examples alone. Aky\"urek et al.\ train a fresh LoRA adapter for each test task on leave-one-out examples from its demonstrations, expand those examples with geometric and color augmentations, and then vote across several augmented views. The update tunes the model to the one rule that matters, and the augmentations turn a handful of demonstrations into a usable training set, which raised an 8B model several-fold. We reproduce this at 0.5B as our baseline and study how its per-task budget should be split.
 
-\textbf{Training data.} re-arc \cite{hodel2024rearc} provides procedural generators, and 1000 verified examples each, for the 400 ARC-AGI-1 training tasks, which we use to strengthen the base model without touching evaluation tasks.
+\textbf{Product of experts} \cite{franzen2025product}. Voting only counts how often a candidate appears and ignores how likely the model finds it. Franzen et al.\ instead score every candidate under every augmented view and rank candidates by their summed log-probability, treating each view as an expert. A correct answer stays plausible under every transformation of the task, while a wrong one usually breaks under some view, so this separates them better than counting. We use PoE to pick answers, where it beats voting by 2--4 points, and we add a constraint that forces every output to be a valid grid.
 
-\todo{Optional: one sentence on adaptive computation / early stopping in general, if space.}
+\textbf{Re-arc} \cite{hodel2024rearc}. The 400 ARC training tasks are too few to learn rules that generalize. Hodel wrote a generator for each training task that produces unlimited new examples of its rule, giving far more training signal without touching the evaluation set. We build 10{,}000 synthetic tasks this way for our base fine-tune and find that most of the benefit shows up during TTT rather than before it.
 
-% ===========================================================================
+\textbf{Scaling test-time compute} \cite{snell2024scaling}. Language models usually get the same inference budget for every question. Snell et al.\ estimate how hard each question is and spend more sampling, search or revision on the harder ones, which beats uniform spending at the same total compute. We test this idea when the per-task compute is training rather than sampling. There, the effect of extra compute only shows up through noisy losses, and one prediction costs as much as the whole training budget, so difficulty-based allocation only helps by skipping tasks.
+
+We also draw on adaptive computation time \cite{graves2016adaptive}, which learns when to stop per input, and on weight averaging \cite{izmailov2018averaging}, which we try as a fix for TTT losing tasks it had already solved. Deli\`ege and Van Droogenbroeck \cite{deliege2026trainingbudgets} show that pretraining and TTT budgets both matter for ARC-specific models; our focus is how a TTT budget is divided across tasks.
+
 \section{Methods}
 
-\subsection{Data, serialization and augmentation}
-A grid becomes digit rows (one digit per cell, one line per row); a prompt lists the demonstrations as \texttt{Input:} and \texttt{Output:} blocks and ends with the test input. Qwen's tokenizer splits digits individually, so a $30\times30$ grid costs about 930 tokens; 99\% of prompts fit in 8,192 tokens, and longer ones drop demonstrations from the front. Augmentations are the 8 dihedral symmetries combined with random permutations of colors 1--9 (background fixed); all are invertible.
+\textbf{Data and metrics.} We fine-tune on the 400 ARC-AGI-1 training tasks and test on the 400 public evaluation tasks. Cheaper comparisons use a fixed random subset of 100 evaluation tasks (\emph{dev}), and ConceptARC \cite{moskvichev2023conceptarc} (160 tasks with three test inputs each) serves as an unseen benchmark that nothing is fit on. Each grid is written one digit per cell and one line per row, and Qwen's tokenizer splits digits individually, so a $30{\times}30$ grid takes about 930 tokens. A prompt lists the demonstrations and then the test input. The \emph{ARC score} is the share of test inputs answered exactly by one of two attempts, averaged per task. We also report cell accuracy (correct cells in the first answer, zero if the size is wrong), size match, the AUC of success predictors, and GPU seconds per task.
 
-\subsection{Baseline}
-We fine-tune Qwen2.5-0.5B \cite{qwen2024qwen25} with LoRA (rank 32, $\alpha=64$, all attention and MLP projections; 17.6M trainable parameters) on the 400 training tasks: each sample uses one pair as the query and the others as demonstrations, under a random augmentation; loss is computed only on the output grid. 2 epochs, effective batch 16, AdamW at $2\times10^{-4}$, cosine decay; 34 minutes on one A10G. \todo{re-arc variant: data size, epochs, time.}
+\textbf{Baseline.} We fine-tune Qwen2.5-0.5B with LoRA (rank 32, $\alpha{=}64$, all attention and MLP projections, 17.6M trainable parameters) on the training tasks. Each sample treats one pair as the query and the rest as demonstrations under a random augmentation (a D8 symmetry plus a shuffle of colors 1--9), with loss only on the output grid. Training runs for 2 epochs at an effective batch size of 16 with AdamW at $2{\times}10^{-4}$, which takes 34 minutes on one A10G. The \emph{re-arc baseline} adds 10{,}000 generated tasks to the same recipe and takes about 5 hours.
 
-\subsection{Test-time training}
-Each evaluation task gets a fresh rank-32 adapter on top of the baseline, trained on leave-one-out examples of its demonstrations under 16 augmentations, at a constant learning rate of $10^{-4}$ (batch 1) for up to 64 steps. We log predictions at steps $\{0,8,16,32,64\}$ and the mean leave-one-out loss every 4 steps. \todo{Warm-start: one shared fine-tune on all evaluation tasks' demonstrations (never test outputs) before per-task TTT; result-dependent.}
+\textbf{Test-time training.} Every evaluation task starts from a fresh rank-32 adapter with the same initialization. It trains on leave-one-out examples of the task's demonstrations under 16 augmentations, with a constant learning rate of $10^{-4}$ and batch size 1, for up to 64 steps. Every 4 steps we log the mean leave-one-out (LOO) loss on the original demonstrations, and we predict at several checkpoints (for example steps 0, 8, 16, 32 and 64). A single run therefore gives the full fixed-budget curve along with every signal an adaptive rule could use.
 
-\subsection{Candidate generation and selection}
-Each prediction greedily decodes one candidate under each of 8 augmentations. \todo{Constrained decoding}: a logits mask allows only digits, newline and end-of-sequence, and forces every row to the first row's width, so every output is a valid grid. A \emph{size filter} infers how output size depends on input size from the demonstrations (same, constant, or integer scale) and drops candidates that break it. Two answers are then chosen by voting or by PoE (summed log-probability across the views).
+\textbf{Prediction.} We greedily decode one candidate under each of 8 augmented views and undo each augmentation. \emph{Constrained decoding} only allows digits, newlines and the end token, and forces every row to match the width of the first, so each output is a valid grid. Two answers are then picked by voting or by PoE. For \emph{weight averaging}, we keep an exponential moving average (EMA, decay 0.9) or a uniform average (SWA, from step 32) of the adapter and predict with both the averaged and the current weights, which gives a paired comparison within one run.
 
-\subsection{Adaptive compute}
-\textbf{Training budget.} Rules decide per task when to stop TTT: absolute and task-relative loss thresholds, loss plateaus, and classic early stopping on a held-out demonstration (keep the best checkpoint, stop when the held-out loss stops improving). A logistic \emph{budget predictor} uses features that cost nothing to compute (number of demonstrations, initial leave-one-out loss, and the output size implied by the demonstrations) to give likely-hopeless tasks a small budget.
-\textbf{Inference budget.} \todo{Candidates are generated in batches of 2 augmentations; generation stops once the leading candidate has $k$ votes.}
+\textbf{Measuring compute.} Each task is charged the GPU seconds it actually used for training steps, loss signals and predictions, all timed on an A10G. Summed over a run, these parts match the measured wall-clock time per task to within 0.4\% on four full runs, so replaying a policy from the logs gives its real end-to-end GPU time. Only model loading, about a minute per run, is left out.
 
-\subsection{Evaluation protocol}
-We report the official ARC score (exact match, 2 attempts) on the 400 public evaluation tasks, cell accuracy and size match of the first attempt, and measured GPU-seconds per task on one NVIDIA A10G. Because every checkpoint and candidate is logged, policies are replayed offline; a policy's cost is its training time up to the stop, its signal checks, and one prediction. Policies are compared with the \emph{best} fixed budget at the same compute. To avoid selection bias, every rule is chosen on a random half of the tasks and scored on the other half (50 random splits, both directions). One task is 0.25 points; we treat differences under about 1 point as ties.
+\textbf{Fair comparison.} Each adaptive policy is compared with the best fixed budget at the same average compute. To be fair to the fixed budget, we let it run on a random subset of tasks and skip the rest, so the comparison line is the upper envelope of every fixed budget and of skipping everything. All policy settings are chosen on a random half of the tasks and scored on the other half (20 splits) unless noted, and paired differences use exact McNemar tests.
 
-% ===========================================================================
+\textbf{Triage.} Before any training, we collect a few nearly free features: the number of demonstrations, the output size the demonstrations imply (same as the input, fixed, or an integer scale, when one fits), the number of training examples, and the LOO loss of the untrained adapter (0.3 s). A logistic regression predicts whether the task will be solved at 64 steps. Tasks below a threshold $\tau$ are skipped completely, with no training, no prediction and no answer, and the rest get the full budget. We also built triage into the live training loop, using the same feature code as the offline replay.
+
+\textbf{Other methods we tried.} On the dev subset we also tested longer training (96 and 128 steps), a higher learning rate, learning-rate warm-up, a shared ``warm-start'' adapter trained on all evaluation demonstrations before per-task TTT, 16 views instead of 8, stopping inference once candidates agree, a filter that drops candidates whose size breaks the demonstrations' size rule, the larger Qwen2.5-1.5B, and several adapter ablations. \S\ref{sec:sources} and \S\ref{sec:stopping} report how each did and why.
+
+\textbf{Runs and noise.} All runs use one A10G and seed 0. We ran the final re-arc setup three times on all 400 tasks and got 25.6\%, 23.2\% and 26.5\% (PoE). Nondeterministic GPU kernels make otherwise identical runs drift apart, and the two furthest apart even pass a paired McNemar test ($p{=}0.02$), so a $p$-value between two single runs understates the real spread. Three identical dev runs scored 19.5--23.5\%. We only trust effects clearly larger than about 3 points on 400 tasks or 4 points on dev, and flag results that fall inside that range.
+
 \section{Results}
+
+Unless marked as dev or ConceptARC, all scores are on the 400 ARC evaluation tasks, and compute is GPU seconds per task on an A10G.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/loss.pdf}
+\caption{Losses. (a) Training loss of the baseline fine-tune (output tokens only), 400 optimizer steps over 2 epochs. (b) Leave-one-out loss of each task's TTT adapter on its un-augmented demonstrations, for tasks solved vs.\ not solved at step 64 (re-arc run, 400 tasks; median and interquartile range, log scale).}
+\label{fig:loss}
+\end{figure}
+
+\textbf{Losses.} The baseline fine-tune brings the training loss from 0.49 to about 0.25 over two epochs (Figure~\ref{fig:loss}a), with noise from the wide spread of task sizes and difficulty. During TTT (Figure~\ref{fig:loss}b) the LOO loss drops for nearly every task, by a median of about 20 times over 64 steps for tasks that end up solved and about 6 times for the rest. Solved tasks start a little lower and fall faster, but the two ranges overlap at every step, and many unsolved tasks fit their demonstrations just as well. Fitting the demonstrations is needed to get the test output right, but it is far from enough, which is the first hint of why loss-based stopping struggles (\S\ref{sec:diagnosis}).
+
+\subsection{Where TTT's accuracy comes from}
+\label{sec:sources}
 
 \begin{table}[t]
 \centering
-\caption{ARC-AGI-1 public evaluation (400 tasks). Seconds are GPU time per task on one A10G.}
+\caption{ARC score (\%) on the 400 evaluation tasks. ``s'' is GPU seconds per task for training to 64 steps plus one PoE prediction. Cell acc.: share of correct cells in the first PoE answer. Significance: exact McNemar test against the row above, at 64 steps (PoE unless noted).}
 \label{tab:main}
-\small
-\begin{tabular}{lccccc}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccccl}
 \toprule
-Method & ARC score & Cell acc. & Size match & s / task \\
+& \multicolumn{3}{c}{PoE, TTT steps} & Vote & & Cell & \\
+Setup & 0 & 32 & 64 & 64 & s & acc. & vs.\ row above \\
 \midrule
-Baseline, direct & 3.1\% & 45.5\% & 60.5\% & 15.1 \\
-Baseline + 8 views, PoE & 4.5\% & 60.2\% & 77.9\% & 23.7 \\
-TTT 32 steps, PoE & 15.5\% & 64.4\% & 77.1\% & 32.7 \\
-TTT 64 steps, PoE & 16.6\% & 65.8\% & 77.9\% & 42.1 \\
-\midrule
-+ constrained decoding \& size filter & \todo{} & \todo{} & \todo{} & \todo{} \\
-+ warm-start & \todo{} & \todo{} & \todo{} & \todo{} \\
-re-arc baseline + TTT 64, PoE & \todo{} & \todo{} & \todo{} & \todo{} \\
-Final: \todo{best configuration + adaptive inference (live run)} & \todo{} & \todo{} & \todo{} & \todo{} \\
+Baseline, no TTT (2 direct attempts) & \multicolumn{3}{c}{3.1} & -- & -- & -- & \\
+TTT, original baseline & 4.5 & 15.5 & 16.6 & 13.4 & 42.1 & 66.2 & \\
++ constrained decoding & 4.8 & 15.0 & 18.8 & 16.6 & 41.5 & 72.8 & +18/$-$9, $p{=}0.12$ (vote 0.01) \\
++ re-arc baseline & 5.6 & 19.9 & \textbf{25.6} & 21.4 & 40.7 & 77.4 & +44/$-$16, $p{<}0.001$ \\
+\quad 3 independent runs, mean & & & 25.1 & 21.0 & & & range 23.2--26.5 \\
+\quad + EMA weights (third run) & & & 26.4 & 22.4 & 40.2 & & vs.\ live: $p{=}1.0$ (vote 0.63) \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{TTT and answer selection}
-TTT raises the ARC score from 3.1\% to 16.6\% (64 steps, PoE), a $5.3\times$ gain; PoE beats voting at every budget by 1.1--3.1 points. Accuracy still rises from 32 to 64 steps. Cell accuracy and size match dip at step 8 before recovering, suggesting early TTT disrupts the model. \todo{learning-rate / warmup result (R5) and 128-step result.}
-
-\subsection{Adaptive training budgets do not beat fixed budgets}
-Chosen on all 400 tasks, the best training-budget rule (stop when the leave-one-out loss falls below 5\% of its step-0 value) scores 17.9\% (PoE) at about the 64-step compute, +1.2 points. Chosen on one half and scored on the other, the selected rule gains $+0.1$ points on average (sd 1.4; voting: $-0.7$), beating fixed budgets by more than noise in 2\% of splits. Holding one demonstration out (100-task subset), accuracy peaks at 32 steps and falls by 64; with all demonstrations the same tasks keep improving to 64 steps (19.5\% PoE), and early stopping on the held-out loss did not help (11.5\% vs.\ 17.5\% for a fixed 32 steps). A budget predictor using only free features (number of demonstrations, initial loss) is at chance (held-out AUC 0.51); adding step-0 prediction features raises it to 0.70, but those cost a full prediction, and giving predicted-hopeless tasks 8 steps instead of 64 still only ties fixed budgets ($-0.2$ points). \todo{rerun with the demonstration-implied output size logged by new runs.} \todo{Reallocation with 128-step logs (R5).}
-
-\textbf{Why.} Two effects limit any training-budget policy. First, one prediction (8 views + PoE) costs about as much as 64 training steps ($\sim$20\,s each), so even perfect stopping saves at most about 43\% per task. Second, the leave-one-out loss is a training loss: it predicts success moderately (AUC 0.58 at step 0 to 0.76 at step 64), but cannot tell a learned rule from a memorized one.
-
 \begin{figure}[t]
 \centering
-\todo{compare.png from \texttt{python -m arc\_ttt.ttt.compare}: accuracy vs.\ GPU-time for fixed budgets, adaptive training, adaptive inference, re-arc}
-\caption{Accuracy vs.\ compute. \todo{caption}}
+\includegraphics[width=\linewidth]{figs/compute.pdf}
+\caption{Accuracy vs.\ GPU time on the 400 ARC evaluation tasks. Fixed budgets for the three setups of Table~\ref{tab:main} (labels: TTT steps, re-arc run with dense checkpoints); dashed: the best fixed budget when a random subset of tasks may be skipped; triage at thresholds 0.08--0.32 (out-of-fold predictions); star: triage with perfect knowledge.}
 \label{fig:compute}
 \end{figure}
 
-\subsection{Adaptive inference}
-\todo{R4: score and inference seconds for 1/2/4/8/16 views vs.\ stop-on-agreement ($k=2,3,4$), with and without the size filter; then the live run (F1) vs.\ fixed (F2).}
+TTT improves the direct baseline five-fold (Table~\ref{tab:main}), and the biggest further gains come from the model and the decoder rather than the budget. Constrained decoding is free and adds 2.2 (PoE) to 3.2 (vote) points. That is inside run-to-run noise, but by ruling out malformed grids it clearly raises size match from 78\% to 86\% and cell accuracy from 66\% to 73\%. The re-arc baseline adds 6.8 points at the same cost ($p{<}0.001$), yet almost none of it shows up before TTT (4.8\% to 5.6\% at step 0). Better pretraining data mostly helps the model \emph{learn faster from a task's own demonstrations}, and the gap grows from 4.9 points at 32 steps to 6.8 at 64. PoE beats voting by 2--4 points throughout, and Figure~\ref{fig:compute} shows the matching accuracy--compute curves.
 
-\subsection{Stronger base model and cheap fixes}
-\todo{R9a constrained decoding + size filter; R9b warm-start; R2/R3 re-arc; R6 1.5B. For each: score change and whether it reduces the TTT steps needed.}
+Table~\ref{tab:dev} covers what didn't help on dev. Going past 64 steps gives nothing, a 3$\times$ higher learning rate hurts, warm-up and extra views change nothing, a shared warm-start hurts, and the 1.5B model is no better while costing 1.7$\times$ as much. The ablations show what TTT depends on. Removing augmentation or the baseline fine-tune roughly halves accuracy, a rank-128 adapter overfits, and an MLP-only adapter matches the full one at 21\% less compute.
 
-\subsection{Ablations and transfer}
-\todo{R7 table: attention-only vs.\ MLP-only LoRA, rank 8/32/128, no TTT augmentation, TTT from the raw base model. R8 ConceptARC per-concept scores.}
+\begin{table}[t]
+\centering
+\caption{Dev subset (100 tasks), ARC score (\%) at 64 TTT steps unless noted. Reference: original baseline + constrained decoding (three identical runs: 19.5, 21.5, 23.5). Paired McNemar $p$ against a reference run from the same batch of runs.}
+\label{tab:dev}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccl}
+\toprule
+Change & PoE & Vote & s/task & Verdict \\
+\midrule
+128 (96) steps instead of 64 & 20.5 (20.5) & 17.0 (18.0) & 62.9 & no gain \\
+Learning rate $3{\times}10^{-4}$ & 14.0 & 13.0 & 45.0 & worse, $p{=}0.01$ \\
+4 warm-up steps & 19.5 & 16.5 & 43.4 & no change \\
+Shared warm-start on evaluation demos & 17.5 & -- & -- & worse, $p{=}0.03$ \\
+16 views instead of 8 & 22.5 & -- & -- & no change \\
+Qwen2.5-1.5B (unconstr.; 0.5B: 19.5) & 19.5 & 20.0 & 72.7 & no gain, 1.7$\times$ cost \\
+\midrule
+No augmentation in TTT & 9.0 & 7.5 & 43.0 & worse, $p{=}0.01$ \\
+No baseline fine-tune & 13.5 & 10.5 & 43.1 & worse, $p{=}0.01$ \\
+LoRA rank 128 / rank 8 & 9.0 / 17.5 & 9.0 / 15.5 & 45.4 / 43.0 & overfits / same \\
+Attention-only / MLP-only LoRA & 15.5 / 18.5 & 12.5 / 14.5 & 31.0 / 34.0 & worse / same, cheaper \\
+\bottomrule
+\end{tabular}
+\end{table}
 
-% ===========================================================================
-\section{Discussion}
-\todo{(1) What the negative result means: fixed budgets are hard to beat when inference dominates and signals are training losses. (2) What did work and by how much. (3) Error analysis: which puzzle types are solved (size-preserving, recoloring) vs.\ not (counting, large outputs), with 2--3 examples. (4) Limitations: one model family, 0.5B scale, A10G timing, offline replay vs.\ live runs. (5) Future work.}
+\subsection{Adaptive stopping does not beat fixed budgets}
+\label{sec:stopping}
 
-\section{Conclusion}
-\todo{3--4 sentences.}
+We replayed several families of stopping rules on the logged runs: stop once the LOO loss drops below an absolute or relative threshold, once it plateaus between checkpoints, or, with one demonstration held out of training, once the held-out loss stops improving. Picked on all 400 tasks, the best rule looks useful (17.9\% vs.\ 16.6\% at about the 64-step cost). Picked on one half and scored on the other, its gain shrinks to $+0.1$ points (sd 1.4), and it beats fixed budgets by more than noise in only 2\% of splits. Early stopping on a held-out demonstration did worse than a fixed 32 steps (11.5\% vs.\ 17.5\% on dev). Ending inference once candidates agree saved at most 10\% of prediction time and never beat 8 fixed views. A learned model that decides at step $k$ whether to keep training, using loss-curve and agreement features (\S\ref{sec:diagnosis}), also ties at $+0.1$ points (sd 1.7).
 
-\section*{Contribution statement}
-\todo{Who did what (does not count toward the page limit).}
+\subsection{Why stopping fails}
+\label{sec:diagnosis}
+
+\textbf{The savings are in tasks that are never solved.} On a run with checkpoints at steps 0, 4, 8, 16, 32 and 64, only 119 of 400 tasks are ever solved. Their first solves are spread evenly across steps, and 23 are solved early and then lost by step 64. A perfect stopping rule that trains the 96 tasks solved at step 64 fully and stops the rest at step 0 scores 23.2\% at 26.3 s per task, against 15.6\% for the best fixed budget at that cost, a 7.7-point gap. Almost all of it comes from the 304 tasks that end unsolved, not from cutting training short on solved ones. If the stopped tasks also skip answering, the same rule reaches 23.2\% at just 8.8 s per task.
+
+\textbf{An answer costs as much as training.} One 8-view PoE prediction takes about 21 s, the same as 64 training steps. Most of that is decoding the grid one token at a time, so fewer views barely help: generation takes 12.1 s with one view and 14.1 s with eight, and only the PoE scoring grows with the view count. A stopping rule therefore saves at most half a task's cost, since the task still has to answer.
+
+\textbf{Success is only moderately predictable.} Figure~\ref{fig:predict}a shows how well we can predict, at step $k$, whether a task will be solved at step 64. Features of the demonstrations alone reach an AUC of 0.63. Adding the LOO loss curve gives 0.78 at step 0 and 0.80 from step 8 on, and features of the intermediate answers add nothing. Even the agreement of the 8 views after full training only reaches 0.78, so the model is about as confident in its wrong answers as in its right ones. Capturing most of the 7.7-point gap would need an AUC near 0.9.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{figs/predict.pdf}
+\caption{(a) Out-of-fold AUC for predicting which tasks will be solved at 64 steps, from information available at step $k$ (logistic regression; ARC, 400 tasks). (b) Triage gain over the best fixed budget at the same GPU time, as more tasks are skipped: out-of-fold on the run the predictor was fit on, a predictor frozen on that run and applied to an independent run, and the same frozen predictor on ConceptARC.}
+\label{fig:predict}
+\end{figure}
+
+\subsection{Triage: skipping hopeless tasks up front}
+\label{sec:triage}
+
+These results point to deciding \emph{before} spending anything. Triage uses the step-0 features (AUC 0.78) and drops predicted-hopeless tasks completely, saving both their training and their answer. On ARC it sits well above both the fixed-budget curves and the random-skip comparison at every compute level below the full budget (Figure~\ref{fig:compute}). With the predictor and threshold chosen on one half of the tasks and scored on the other, triage gains 7.4 points (sd 2.3, positive in all 20 splits) and scores 17.0\% at 36\% of the full compute by skipping 57\% of tasks. With a milder threshold it keeps 21.6\% of the 23.2\% at two-thirds of the cost. A predictor frozen on this run and applied unchanged to an independent run gains 9.9 points, and on the run with the original baseline, a different model, it gains 8.6. Triage doesn't raise the best score at full compute. What it does is reach similar accuracy for much less.
+
+\textbf{It does not carry over to ConceptARC.} On this unseen benchmark the frozen predictor loses 2.9 points at its chosen threshold, and its AUC falls to 0.65 (Figure~\ref{fig:predict}b). Even when fit on ConceptARC itself, the held-out selection chooses to skip nothing. ConceptARC is much easier for our model: 43.5\% is solved at 64 steps and 25.4\% at step 0, so few tasks are hopeless and skipping one gives up a cheap chance of success. The cues that flag hopeless ARC tasks also stop working there. Triage makes sense when most tasks are out of reach, as with a small model on ARC-AGI, and needs to be refit, or dropped, when the mix of task difficulty changes.
+
+\subsection{Weight averaging}
+
+Since 23 tasks are solved and then lost, we tried averaging the TTT weights. On dev, EMA raised voting from 14.5\% to 22.0\% ($p{=}0.008$) and recovered 5 of the 10 lost tasks, and SWA went from 16.5\% to 21.0\%. On all 400 tasks the effect mostly disappears (voting 21.5\% to 22.4\%, PoE 26.5\% to 26.4\%), and on ConceptARC EMA adds about 2--3 points without reaching significance. Averaging is free and never hurt, but its effect is small, and the dev result shows how far 100-task estimates can drift.
+
+\section{Discussion and Analysis}
+
+\textbf{Why TTT works, and where it stops.} A few gradient steps on a task's own demonstrations pull the model toward that task's rule, which reading the examples in context rarely achieves at 0.5B (3.1\% without TTT). The ablations show what makes this possible. Augmentation is essential (9.0\% without it vs.\ 19.5\%), since with only two to five examples the adapter would otherwise memorize them, while symmetries and color shuffles push it to learn the rule instead of the pixels. The baseline fine-tune matters too (13.5\% without it), because TTT needs a model that already understands the grid format. Adapter capacity has to match the tiny amount of data: rank 128 overfits, while rank 8 or MLP-only adapters lose little. Accuracy stops improving at 64 steps even though the LOO loss keeps falling (Figure~\ref{fig:loss}b). Past that point the adapter fits the demonstrations more and more closely without generalizing any better, and some solved tasks are lost along the way. This is ordinary overfitting, and it explains why more steps, a higher learning rate or a shared warm-start don't help. PoE beats voting because a correct grid stays likely under every view, while a wrong grid that one view produces confidently usually looks unlikely under the others.
+
+\textbf{Why the base model matters most.} Re-arc adds almost nothing before TTT (+0.8 points) but 6.8 points after 64 steps, and the gap widens with training. Seeing many varied examples of each rule seems to give the model a starting point from which a few gradient steps on a new task go further, a kind of learning to adapt rather than extra knowledge it can apply directly. Constrained decoding helps for a simpler reason: a 0.5B model often writes a nearly right grid with one uneven row, and forbidding malformed output turns some of those into correct answers.
+
+\textbf{When adaptive allocation can work.} Three findings explain why stopping rules fail. Most tasks are out of reach (281 of 400 are never solved), so the waste is compute spent on them rather than extra steps on solved tasks. An answer costs as much as all of training, so stopping saves at most half of a task's cost. And solved and unsolved tasks fit their demonstrations about equally well, so losses give a weak signal. Rules tuned in-sample only look helpful (+1.2 points) because their thresholds fit noise. Triage works on ARC because it targets the first problem and avoids the second: a skipped task saves its answer as well as its training, so even a predictor with an AUC of 0.78 is worth 7.4 points at a third of the compute. The same logic explains the ConceptARC failure. There, many tasks are solvable and even the untrained answer is often right, so skipping costs more than it saves, and the size and loss cues that mark hopeless ARC tasks no longer separate hopeless tasks from solvable ones.
+
+\textbf{Strengths and limitations of each approach.} The \emph{fixed-budget baseline} is simple and robust, only needs a step count, and with re-arc and constrained decoding is our most accurate system (25.6\%). Its weakness is that three quarters of its compute goes to tasks it never solves. \emph{Stopping rules} are cheap and need no training, but their signals are weak and they can only save the smaller half of the cost, and we found no setting where they beat a fixed budget on held-out tasks. \emph{Triage} gives the largest efficiency gain we found, costs one forward pass per task and is easy to deploy. However, it never raises the top score, it assumes most tasks are hopeless, and its predictor is specific to one benchmark. \emph{Weight averaging} is free but its effect at scale is small.
+
+\textbf{Failure cases.} At the threshold chosen on ARC, triage skips 25 of the 96 tasks that 64 steps would solve. These tasks don't stand out in output size or number of demonstrations, but they start with about twice the initial LOO loss (median 0.20 vs.\ 0.10), so the predictor leans on a cue that some still-learnable tasks fail. The 23 lost tasks aren't reliably recovered by choosing the checkpoint whose views agree most (24.4\% vs.\ 25.6\% for the last checkpoint) or by weight averaging at scale. Spending the saved compute on a second independent run per task and combining both runs' PoE scores didn't help either (23.1\% at twice the cost).
+
+\textbf{Limitations.} We use one small model family (0.5B, with one 1.5B check) and one GPU type, so timings and the cost of an answer relative to training will differ elsewhere, and a larger model would solve more tasks and shrink triage's advantage. Triage's gains come from replaying logged runs whose timings match wall-clock within 0.4\%, not from a separate live deployment. We built live triage but didn't run it at scale. Each configuration ran once except the final one, and identical runs differ by up to 3.3 points on 400 tasks, more than several effects we report (constrained decoding, EMA and most dev ablations). Only the re-arc and triage gains clearly exceed that. We did not evaluate on ARC-AGI-2 or the private ARC test set.
+
+\textbf{Possible improvements.} Better difficulty prediction is the main lever, since most of the possible gain needs an AUC near 0.9. Features from the model itself, such as hidden states of the demonstrations or the loss after a few gradient steps, may carry more information than losses alone, and fitting the predictor on several benchmarks could fix the ConceptARC failure. Cheaper answers would make every adaptive policy more valuable, and since sequential decoding dominates the cost, stopping hopeless candidates early or speculative decoding would help directly. Finally, the compute that triage saves could be put to better use, for example by running a larger model on the tasks predicted to be solvable.
+
+\section*{Contribution Statement}
+We followed the division of labor in our proposal. \textbf{Avi Karthikeyan} led data and baselines: the ARC and re-arc data pipelines, grid serialization and augmentations, the baseline LoRA fine-tunes (original and re-arc), the evaluation harness, and the ablations. \textbf{Nikhil Konkimalla} led the test-time methods: the per-task TTT loop, answer selection (voting and PoE) and constrained decoding, and the adaptive-budget methods (stopping rules, the success predictor and triage). Compute was split across both members' AWS accounts: Avi ran the baselines, the main TTT runs and the dev-subset experiments; Nikhil ran the final ConceptARC, weight-averaging and timing runs. Both members shared the analysis, error analysis and writing.
+
 
 \printbibliography
 
